@@ -23,6 +23,12 @@ import {
 } from "./runtime.mjs";
 import { publicIssueFiles, readEvergreenHistory, requiredDailyTypes, selectCandidates } from "./ranking.mjs";
 import { collectCorroborations, selectCorroborationSeeds } from "./corroboration.mjs";
+import {
+  focusCountRange,
+  focusRatioBand,
+  horizonQuotaInstruction,
+  horizonQuotaRule,
+} from "./horizon-quota.mjs";
 
 const dryRun = process.argv.includes("--dry-run");
 /** 允许在 --dry-run 下一并试跑同题反查（付费通道会真花额度，只给验证用）。 */
@@ -100,17 +106,13 @@ function promptMessages(config, candidates, preferences, date, requiredTypes, co
     (entry) => Date.parse(entry.expiresAt) > Date.now(),
   );
   const horizonCandidates = candidates.filter((candidate) => candidate.laneHint === "horizon");
-  const horizonFloor = Math.min(horizonCandidates.length, 2);
-  const horizonSuggested = Math.min(horizonCandidates.length, 3);
-  const focusCeilingPercent = Math.round(config.generation.focusRatioMaximum * 100);
   /*
-   * 这里必须写死数字：generate 的焦点比例闸门在 >focusRatioMaximum+0.08 时直接抛错，
-   * 而模型只知道「70%-75%」这种软表述时会随手只放 1 条视野之外（10 条里 1 条 = 0.90），
-   * 2026-10-01 的五次 "focus ratio outside the allowed range" 就是这么来的。
+   * 配额必须写成整数条数，不能只写比例：闸门比的是「视野之外条数 / 整期条数」，
+   * 而模型只知道「70%-75%」时会按「建议 3 条」理解——6 条的整期里 3 条就把
+   * 目之所及压到 0.50，7 条是 0.57，都低于下限 0.66（2026-12-04 一夜连红 5 次）。
+   * 条数与比例的换算放在 horizon-quota.mjs，与闸门共用同一份算术。
    */
-  const horizonInstruction = horizonFloor > 0
-    ? `候选中存在视野之外条目；本期必须至少选 ${horizonFloor} 条视野之外，建议 ${horizonSuggested} 条（约占 25%-30%）。硬性约束：目之所及占比不得超过 ${focusCeilingPercent}%，超出会被整期判为不合格并重写。`
-    : "本期候选中没有可用的视野之外条目，不要虚构；全部选择目之所及是允许的。";
+  const horizonInstruction = horizonQuotaInstruction(config, horizonCandidates.length);
 
   return [
     {
@@ -400,14 +402,22 @@ function validateGenerated(data, candidates, config, requiredTypes, extraCandida
   if (uniqueNormalized.filter((item) => item.featured).length > 1) {
     throw new Error("Generated issue contains more than one featured item.");
   }
-  const focusRatio = uniqueNormalized.filter((item) => item.lane === "focus").length / uniqueNormalized.length;
+  /*
+   * 闸门按整数条数判，不按浮点比例判。
+   * 6-10 条这种小样本里，比例区间未必有整数可达（6 条只能 4:2，五五开就是 0.50），
+   * 用比例直接比较等于让模型碰运气；改成条数区间后，提示词里的「固定 N 条」与闸门
+   * 是同一份算术，写对就一定过。候选池里视野之外不够时跳过判罚——错在池子不在模型。
+   */
+  const itemCount = uniqueNormalized.length;
+  const focusCount = uniqueNormalized.filter((item) => item.lane === "focus").length;
+  const focusRange = focusCountRange(config, itemCount);
   const availableHorizon = candidates.filter((candidate) => candidate.laneHint === "horizon").length;
   if (
-    uniqueNormalized.length >= config.generation.minimumItems &&
-    availableHorizon >= Math.floor(uniqueNormalized.length * (1 - config.generation.focusRatioMaximum)) &&
-    (focusRatio < config.generation.focusRatioMinimum - 0.04 || focusRatio > config.generation.focusRatioMaximum + 0.08)
+    itemCount >= config.generation.minimumItems &&
+    availableHorizon >= itemCount - focusRange.maximum &&
+    (focusCount < focusRange.minimum || focusCount > focusRange.maximum)
   ) {
-    throw new Error(`Generated focus ratio ${focusRatio.toFixed(2)} is outside the allowed range.`);
+    throw new Error(`Generated focus ratio ${(focusCount / itemCount).toFixed(2)} is outside the allowed range.`);
   }
   if (uniqueNormalized.filter((item) => item.type === "opportunity").length > 2) {
     throw new Error("Generated issue contains more than two opportunity items.");
@@ -623,7 +633,7 @@ for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
         ...messages,
         {
           role: "user",
-          content: `上一份输出不是完整有效且可校验的 JSON。重新生成一次：只输出单个 JSON 对象，共 ${config.generation.minimumItems}-${config.generation.maximumItems} 条；每条必须引用候选数据中的真实 candidateIds；每条摘要 ${config.generation.summaryMinimumCharacters}-${config.generation.summaryMaximumCharacters} 个中文字符，标题与摘要里的英文缩写合计不超过 ${Number(config.editorialRules?.maximumAcronymsPerSummary ?? 3)} 个；视野之外的条目不得少于 ${Math.min(Math.max(1, Math.min(selected.filter((candidate) => candidate.laneHint === "horizon").length, 2)), config.generation.maximumItems)} 条；固定栏目（ai-tip / ai-know）的摘要必须写出具体对象或数字，不得把来源导语改写成同义反复。`,
+          content: `上一份输出不是完整有效且可校验的 JSON。重新生成一次：只输出单个 JSON 对象，共 ${config.generation.minimumItems}-${config.generation.maximumItems} 条；每条必须引用候选数据中的真实 candidateIds；每条摘要 ${config.generation.summaryMinimumCharacters}-${config.generation.summaryMaximumCharacters} 个中文字符，标题与摘要里的英文缩写合计不超过 ${Number(config.editorialRules?.maximumAcronymsPerSummary ?? 3)} 个；${horizonQuotaRule(config, selected.filter((candidate) => candidate.laneHint === "horizon").length)}，目之所及占比必须落在 ${Math.round(focusRatioBand(config).floor * 100)}%-${Math.round(focusRatioBand(config).ceiling * 100)}% 之间；固定栏目（ai-tip / ai-know）的摘要必须写出具体对象或数字，不得把来源导语改写成同义反复。`,
         },
       ];
   try {
